@@ -1,0 +1,1359 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>초파리로 살아남기 3D V8</title>
+  <style>
+    html,body {
+      margin:0; height:100%; overflow:hidden; background:#111;
+      font-family:Arial,"Noto Sans KR",sans-serif;
+    }
+    #game { width:100%; height:100%; display:block; }
+    #ui {
+      position:fixed; left:16px; top:14px; z-index:10;
+      color:white; background:rgba(0,0,0,.48); padding:12px 14px;
+      border-radius:12px; backdrop-filter:blur(7px); line-height:1.5;
+      min-width:290px;
+    }
+    #title { font-size:20px; font-weight:800; }
+    #help { font-size:13px; opacity:.84; margin-top:4px; }
+    #eating { color:#ffe56f; font-weight:800; min-height:22px; }
+    #danger {
+      position:fixed; left:50%; top:18px; transform:translateX(-50%);
+      z-index:12; color:white; background:rgba(181,25,25,.86);
+      padding:9px 17px; border-radius:999px; font-weight:900;
+      display:none; box-shadow:0 0 24px rgba(255,40,40,.35);
+    }
+    #stun {
+      position:fixed; left:50%; top:76px; transform:translateX(-50%);
+      z-index:13; color:white; background:rgba(0,115,255,.88);
+      padding:10px 18px; border-radius:999px; font-weight:900;
+      display:none; box-shadow:0 0 28px rgba(0,170,255,.58);
+    }
+    #center {
+      position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+      pointer-events:none; z-index:20;
+    }
+    #panel {
+      display:none; text-align:center; color:white; background:rgba(0,0,0,.76);
+      padding:28px 34px; border-radius:18px; pointer-events:auto;
+    }
+    button {
+      border:0; border-radius:999px; padding:11px 20px; cursor:pointer;
+      font-weight:800; font-size:15px;
+    }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="title">초파리로 살아남기 3D</div>
+    <div>점수: <b id="score">0</b> · 생존: <b id="time">0.0</b>초</div>
+    <div id="eating"></div>
+    <div id="help">WASD 이동 · Space 상승 · Shift 하강 · 마우스 드래그 시점</div>
+  </div>
+
+  <div id="danger">공격 경고</div>
+  <div id="stun">감전!</div>
+
+  <div id="center">
+    <div id="panel">
+      <h1>게임 오버</h1>
+      <p id="result"></p>
+      <button id="restart">다시 시작</button>
+    </div>
+  </div>
+
+  <canvas id="game"></canvas>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+    const canvas = document.querySelector("#game");
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xd9c8a8);
+    scene.fog = new THREE.Fog(0xd9c8a8, 11, 34);
+
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+    camera.position.set(0, 5.5, 9.5);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.target.set(0, 1.5, 0);
+    controls.minDistance = 4;
+    controls.maxDistance = 13;
+    controls.maxPolarAngle = Math.PI * 0.48;
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x5b4632, 2.35));
+    const sun = new THREE.DirectionalLight(0xffffff, 2.6);
+    sun.position.set(4, 10, 6);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    scene.add(sun);
+
+    const table = new THREE.Mesh(
+      new THREE.BoxGeometry(14, 0.7, 10),
+      new THREE.MeshStandardMaterial({ color:0x8b5a2b, roughness:0.85 })
+    );
+    table.position.y = -0.35;
+    table.receiveShadow = true;
+    scene.add(table);
+
+    // 큰 식판
+    const tray = new THREE.Mesh(
+      new THREE.BoxGeometry(6.2, 0.18, 4.5),
+      new THREE.MeshStandardMaterial({ color:0xdadada, metalness:0.08, roughness:0.35 })
+    );
+    tray.position.set(1.2, 0.11, -0.45);
+    tray.receiveShadow = true;
+    scene.add(tray);
+
+    // ---------- 음식 ----------
+    const foods = [];
+    const crumbParticles = [];
+
+    function dish(x,z,r=0.95,color=0xf4f4f4) {
+      const d = new THREE.Mesh(
+        new THREE.CylinderGeometry(r, r*1.04, 0.15, 36),
+        new THREE.MeshStandardMaterial({ color, roughness:0.42 })
+      );
+      d.position.set(x,0.26,z);
+      d.receiveShadow = true;
+      scene.add(d);
+      return d;
+    }
+
+    function createRice() {
+      const x=-0.25, z=-0.65;
+
+      // 사진처럼 둥근 금속 밥그릇
+      const metalMat = new THREE.MeshStandardMaterial({
+        color:0xb8aa95, metalness:0.82, roughness:0.28
+      });
+
+      const bowlWall = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.88,0.72,0.66,48,1,true),
+        metalMat
+      );
+      bowlWall.position.set(x,0.56,z);
+      bowlWall.castShadow=true;
+      bowlWall.receiveShadow=true;
+      scene.add(bowlWall);
+
+      const bowlBottom = new THREE.Mesh(
+        new THREE.SphereGeometry(0.73,40,20,0,Math.PI*2,Math.PI/2,Math.PI/2),
+        metalMat
+      );
+      bowlBottom.scale.y=0.50;
+      bowlBottom.position.set(x,0.24,z);
+      bowlBottom.castShadow=true;
+      scene.add(bowlBottom);
+
+      const rim = new THREE.Mesh(
+        new THREE.TorusGeometry(0.88,0.055,12,48),
+        new THREE.MeshStandardMaterial({
+          color:0xd0c3ae, metalness:0.9, roughness:0.2
+        })
+      );
+      rim.rotation.x=Math.PI/2;
+      rim.position.set(x,0.89,z);
+      rim.castShadow=true;
+      scene.add(rim);
+
+      // 한 덩어리로 봉긋하게 쌓인 밥
+      const edible = new THREE.Group();
+      edible.position.set(x,0.84,z);
+
+      const riceMat = new THREE.MeshStandardMaterial({
+        color:0xfffdf4, roughness:0.92
+      });
+
+      const mound = new THREE.Mesh(
+        new THREE.SphereGeometry(0.82,40,24,0,Math.PI*2,0,Math.PI/2),
+        riceMat
+      );
+      mound.scale.set(1,0.78,1);
+      mound.position.y=0.02;
+      mound.castShadow=true;
+      edible.add(mound);
+
+      // 표면의 밥알 표현
+      const grainGeo = new THREE.SphereGeometry(0.055,8,6);
+      for(let i=0;i<95;i++){
+        const theta=Math.random()*Math.PI*2;
+        const radius=Math.sqrt(Math.random())*0.74;
+        const normalized=radius/0.82;
+        const height=0.05 + Math.sqrt(Math.max(0,1-normalized*normalized))*0.60;
+
+        const grain=new THREE.Mesh(grainGeo,riceMat);
+        grain.position.set(
+          Math.cos(theta)*radius,
+          height + (Math.random()-0.5)*0.045,
+          Math.sin(theta)*radius
+        );
+        grain.scale.set(1.25,0.55,0.72);
+        grain.rotation.set(
+          Math.random()*0.5,
+          Math.random()*Math.PI,
+          Math.random()*0.5
+        );
+        grain.castShadow=true;
+        edible.add(grain);
+      }
+
+      scene.add(edible);
+      foods.push({
+        name:"밥", center:new THREE.Vector3(x,1.06,z), radius:0.96,
+        edible, health:100, maxHealth:100, respawn:0, points:80
+      });
+    }
+
+    function createStew() {
+      const x=2.25, z=-0.7;
+      const bowl = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.92,0.72,0.52,36),
+        new THREE.MeshStandardMaterial({ color:0x262626, roughness:0.55 })
+      );
+      bowl.position.set(x,0.46,z);
+      bowl.castShadow = true;
+      scene.add(bowl);
+
+      const edible = new THREE.Group();
+      edible.position.set(x,0.75,z);
+
+      const soup = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.77,0.77,0.07,36),
+        new THREE.MeshStandardMaterial({ color:0xb72b1e, roughness:0.65, emissive:0x350300 })
+      );
+      edible.add(soup);
+
+      const tofuMat = new THREE.MeshStandardMaterial({ color:0xf4e8c9 });
+      const kimchiMat = new THREE.MeshStandardMaterial({ color:0xd34b1f });
+      for (let i=0;i<11;i++) {
+        const cube = new THREE.Mesh(
+          new THREE.BoxGeometry(0.14+Math.random()*0.12,0.10,0.14+Math.random()*0.1),
+          i%3===0 ? tofuMat : kimchiMat
+        );
+        const a=Math.random()*Math.PI*2, rr=Math.random()*0.58;
+        cube.position.set(Math.cos(a)*rr,0.08+Math.random()*0.08,Math.sin(a)*rr);
+        cube.rotation.y=Math.random()*Math.PI;
+        cube.castShadow=true;
+        edible.add(cube);
+      }
+      scene.add(edible);
+      foods.push({
+        name:"김치찌개", center:new THREE.Vector3(x,0.82,z), radius:0.82,
+        edible, health:100, maxHealth:100, respawn:0, points:110
+      });
+    }
+
+    function createHam() {
+      const x=1.15, z=0.82;
+      dish(x,z,0.9,0xf0f0f0);
+      const edible = new THREE.Group();
+      edible.position.set(x,0.43,z);
+      const mat = new THREE.MeshStandardMaterial({ color:0xe86c72, roughness:0.72 });
+      for (let i=0;i<5;i++) {
+        const slice = new THREE.Mesh(new THREE.BoxGeometry(0.95,0.10,0.48),mat);
+        slice.position.set((i-2)*0.10,i*0.07,(i%2)*0.08);
+        slice.rotation.y = -0.18 + i*0.06;
+        slice.castShadow=true;
+        edible.add(slice);
+      }
+      scene.add(edible);
+      foods.push({
+        name:"햄", center:new THREE.Vector3(x,0.62,z), radius:0.78,
+        edible, health:100, maxHealth:100, respawn:0, points:95
+      });
+    }
+
+    createRice();
+    createStew();
+    createHam();
+
+    function spawnCrumb(pos, color=0xffe07a) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.035,6,6),
+        new THREE.MeshBasicMaterial({ color, transparent:true, opacity:1 })
+      );
+      mesh.position.copy(pos);
+      mesh.position.x += (Math.random()-0.5)*0.35;
+      mesh.position.z += (Math.random()-0.5)*0.35;
+      scene.add(mesh);
+      crumbParticles.push({
+        mesh,
+        velocity:new THREE.Vector3((Math.random()-0.5)*0.45,0.55+Math.random()*0.35,(Math.random()-0.5)*0.45),
+        life:0.55
+      });
+    }
+
+    // ---------- 단순하고 덜 징그러운 초파리 ----------
+    function localSegment(a,b,r,material,radial=10){
+      const mid=a.clone().add(b).multiplyScalar(0.5);
+      const length=a.distanceTo(b);
+      const mesh=new THREE.Mesh(
+        new THREE.CylinderGeometry(r*0.72,r,length,radial),
+        material
+      );
+      mesh.position.copy(mid);
+      mesh.quaternion.setFromUnitVectors(
+        new THREE.Vector3(0,1,0),
+        b.clone().sub(a).normalize()
+      );
+      mesh.castShadow=true;
+      return mesh;
+    }
+
+    const fly = new THREE.Group();
+    scene.add(fly);
+
+    const body = new THREE.Mesh(
+      new THREE.SphereGeometry(0.24,20,20),
+      new THREE.MeshStandardMaterial({
+        color:0x222222,
+        roughness:0.7
+      })
+    );
+    body.scale.set(0.8,1.3,0.75);
+    body.castShadow=true;
+    fly.add(body);
+
+    const head = new THREE.Mesh(
+      new THREE.SphereGeometry(0.17,18,18),
+      new THREE.MeshStandardMaterial({color:0x3a3028})
+    );
+    head.position.z=-0.3;
+    fly.add(head);
+
+    const eyeMat = new THREE.MeshStandardMaterial({
+      color:0xcc2020,
+      emissive:0x3f0000
+    });
+
+    for(const x of [-0.11,0.11]){
+      const eye=new THREE.Mesh(
+        new THREE.SphereGeometry(0.07,14,14),
+        eyeMat
+      );
+      eye.position.set(x,0,-0.42);
+      fly.add(eye);
+    }
+
+    const wingMat = new THREE.MeshStandardMaterial({
+      color:0xdaf2ff,
+      transparent:true,
+      opacity:0.58,
+      side:THREE.DoubleSide
+    });
+
+    const wingGeo = new THREE.SphereGeometry(0.22,18,10);
+
+    const leftWing = new THREE.Mesh(wingGeo,wingMat);
+    leftWing.scale.set(1.7,0.20,0.7);
+    leftWing.position.set(-0.27,0.08,0.02);
+    leftWing.rotation.z=0.45;
+    fly.add(leftWing);
+
+    const rightWing=leftWing.clone();
+    rightWing.position.x=0.27;
+    rightWing.rotation.z=-0.45;
+    fly.add(rightWing);
+
+    fly.position.set(-2.7,1.8,2.5);
+    // 속도감용 잔상
+    const trails=[];
+    function spawnTrail() {
+      const m = new THREE.Mesh(
+        new THREE.SphereGeometry(0.055,7,7),
+        new THREE.MeshBasicMaterial({ color:0xe7f7ff, transparent:true, opacity:0.55 })
+      );
+      m.position.copy(fly.position);
+      m.position.z += 0.16;
+      scene.add(m);
+      trails.push({mesh:m,life:0.34});
+    }
+
+    // ---------- 실제 느낌을 강화한 매달린 거미 ----------
+    function createHangingSpider(anchorX,anchorZ,startDelay=0) {
+      const g=new THREE.Group();
+
+      const abdomenMat=new THREE.MeshStandardMaterial({
+        color:0x2a1d16,roughness:0.86
+      });
+      const carapaceMat=new THREE.MeshStandardMaterial({
+        color:0x181412,roughness:0.77
+      });
+      const legMat=new THREE.MeshStandardMaterial({
+        color:0x231914,roughness:0.88
+      });
+
+      // 배
+      const abdomen=new THREE.Mesh(
+        new THREE.SphereGeometry(0.37,28,24),
+        abdomenMat
+      );
+      abdomen.scale.set(0.94,0.78,1.24);
+      abdomen.position.z=0.19;
+      abdomen.castShadow=true;
+      g.add(abdomen);
+
+      // 등 무늬
+      const pattern=new THREE.Mesh(
+        new THREE.SphereGeometry(0.24,20,16,0,Math.PI*2,0,Math.PI/2),
+        new THREE.MeshStandardMaterial({
+          color:0x75503a,roughness:0.9
+        })
+      );
+      pattern.scale.set(0.50,0.20,0.72);
+      pattern.position.set(0,0.27,0.24);
+      pattern.rotation.x=Math.PI;
+      g.add(pattern);
+
+      // 머리가슴
+      const cephalothorax=new THREE.Mesh(
+        new THREE.SphereGeometry(0.26,24,20),
+        carapaceMat
+      );
+      cephalothorax.scale.set(1.0,0.82,1.08);
+      cephalothorax.position.z=-0.31;
+      cephalothorax.castShadow=true;
+      g.add(cephalothorax);
+
+      // 8개의 눈
+      const eyeMat=new THREE.MeshStandardMaterial({
+        color:0x8d1717,emissive:0x220000,roughness:0.32
+      });
+      const eyePositions=[
+        [-0.10,0.09,-0.52],[0.10,0.09,-0.52],
+        [-0.16,0.03,-0.50],[0.16,0.03,-0.50],
+        [-0.07,0.01,-0.55],[0.07,0.01,-0.55],
+        [-0.14,-0.045,-0.49],[0.14,-0.045,-0.49]
+      ];
+      for(const p of eyePositions){
+        const eye=new THREE.Mesh(
+          new THREE.SphereGeometry(0.032,10,10),
+          eyeMat
+        );
+        eye.position.set(...p);
+        g.add(eye);
+      }
+
+      // 독니
+      for(const side of [-1,1]){
+        const fang=localSegment(
+          new THREE.Vector3(side*0.075,-0.08,-0.49),
+          new THREE.Vector3(side*0.055,-0.20,-0.58),
+          0.022,
+          new THREE.MeshStandardMaterial({
+            color:0x3b2b20,roughness:0.75
+          }),
+          8
+        );
+        g.add(fang);
+      }
+
+      // 관절형 8개 다리
+      const legRoots=[];
+      const legAngles=[-0.82,-0.34,0.30,0.78];
+      for(const side of [-1,1]){
+        for(let row=0;row<4;row++){
+          const root=new THREE.Group();
+          root.position.set(side*0.20,-0.02,-0.22+row*0.15);
+          root.userData.side=side;
+          root.userData.row=row;
+          root.userData.phase=row*0.8+(side>0?0.45:0);
+          g.add(root);
+          legRoots.push(root);
+
+          const spread=0.50+Math.abs(row-1.5)*0.08;
+          const foreAft=legAngles[row];
+
+          const hip=new THREE.Vector3(0,0,0);
+          const knee=new THREE.Vector3(
+            side*spread,
+            0.08-Math.abs(row-1.5)*0.025,
+            foreAft*0.30
+          );
+          const ankle=new THREE.Vector3(
+            side*(spread+0.33),
+            -0.10,
+            foreAft*0.56
+          );
+          const tip=new THREE.Vector3(
+            side*(spread+0.48),
+            -0.24,
+            foreAft*0.69
+          );
+
+          root.add(localSegment(hip,knee,0.030,legMat,8));
+          root.add(localSegment(knee,ankle,0.024,legMat,8));
+          root.add(localSegment(ankle,tip,0.014,legMat,7));
+
+          const joint1=new THREE.Mesh(
+            new THREE.SphereGeometry(0.040,10,10),
+            legMat
+          );
+          joint1.position.copy(knee);
+          root.add(joint1);
+
+          const joint2=new THREE.Mesh(
+            new THREE.SphereGeometry(0.032,10,10),
+            legMat
+          );
+          joint2.position.copy(ankle);
+          root.add(joint2);
+        }
+      }
+
+      const anchor=new THREE.Vector3(anchorX,6.45,anchorZ);
+      g.position.copy(anchor);
+      g.position.y=6.08;
+      scene.add(g);
+
+      const webGeometry=new THREE.BufferGeometry();
+      webGeometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(6),3)
+      );
+      const web=new THREE.Line(
+        webGeometry,
+        new THREE.LineBasicMaterial({
+          color:0xffffff,
+          transparent:true,
+          opacity:0.82
+        })
+      );
+      scene.add(web);
+
+      return {
+        mesh:g,
+        web,
+        anchor,
+        legs:legRoots,
+        state:"waiting",
+        timer:-startDelay,
+        nextDrop:2.0+Math.random()*1.7,
+        target:new THREE.Vector3(anchorX,1.3,anchorZ),
+        targetY:1.3,
+        huntDuration:2.15+Math.random()*0.65,
+        huntSpeed:4.2+Math.random()*0.7,
+        phase:Math.random()*Math.PI*2
+      };
+    }
+
+    const spiders=[
+      createHangingSpider(-3.9,-2.1,0.4),
+      createHangingSpider(4.0,2.2,1.8)
+    ];
+
+    function updateSpiderWeb(spider){
+      const arr=spider.web.geometry.attributes.position.array;
+      arr[0]=spider.anchor.x;
+      arr[1]=spider.anchor.y;
+      arr[2]=spider.anchor.z;
+      arr[3]=spider.mesh.position.x;
+      arr[4]=spider.mesh.position.y+0.31;
+      arr[5]=spider.mesh.position.z;
+      spider.web.geometry.attributes.position.needsUpdate=true;
+    }
+
+    function animateSpiderLegs(spider,amount){
+      const now=performance.now()*0.016;
+      for(const leg of spider.legs){
+        const phase=leg.userData.phase;
+        const side=leg.userData.side;
+        leg.rotation.x=
+          Math.sin(now*amount+phase)*0.15*amount;
+        leg.rotation.z=
+          side*Math.sin(now*amount+phase+1.2)*0.10*amount;
+      }
+    }
+
+    function startSpiderAttack(){
+      const available=spiders.filter(s=>s.state==="waiting");
+      if(available.length===0)return false;
+
+      // 거미 공격 차례에는 두 마리가 동시에 내려옴
+      spidersInCurrentAttack=available.length;
+
+      available.forEach((spider,index)=>{
+        const sideOffset=index%2===0?-0.75:0.75;
+        const depthOffset=index%2===0?0.40:-0.40;
+
+        spider.state="descending";
+        spider.timer=0;
+        spider.target.set(
+          THREE.MathUtils.clamp(
+            fly.position.x+
+            velocity.x*0.16+
+            sideOffset+
+            (Math.random()-0.5)*0.30,
+            -5.7,5.7
+          ),
+          0,
+          THREE.MathUtils.clamp(
+            fly.position.z+
+            velocity.z*0.16+
+            depthOffset+
+            (Math.random()-0.5)*0.30,
+            -3.9,3.9
+          )
+        );
+        spider.targetY=THREE.MathUtils.clamp(
+          fly.position.y,
+          0.82,
+          4.1
+        );
+      });
+
+      dangerEl.textContent="거미 두 마리가 동시에 내려옵니다!";
+      dangerEl.style.background="rgba(55,35,25,.90)";
+      dangerEl.style.display="block";
+      return true;
+    }
+
+    function updateHangingSpiders(dt){
+      for(const spider of spiders){
+        spider.timer+=dt;
+
+        if(spider.state==="waiting"){
+          spider.mesh.position.y=6.08;
+          spider.mesh.position.x=THREE.MathUtils.lerp(
+            spider.mesh.position.x,spider.anchor.x,0.045
+          );
+          spider.mesh.position.z=THREE.MathUtils.lerp(
+            spider.mesh.position.z,spider.anchor.z,0.045
+          );
+          spider.mesh.rotation.y+=dt*0.22;
+          animateSpiderLegs(spider,0.35);
+        }
+
+        else if(spider.state==="descending"){
+          spider.mesh.position.x=THREE.MathUtils.lerp(
+            spider.mesh.position.x,spider.target.x,0.095
+          );
+          spider.mesh.position.z=THREE.MathUtils.lerp(
+            spider.mesh.position.z,spider.target.z,0.095
+          );
+          spider.mesh.position.y-=3.8*dt;
+          spider.mesh.rotation.y+=dt*2.2;
+          animateSpiderLegs(spider,1.5);
+
+          if(spider.mesh.position.y<=spider.targetY){
+            spider.mesh.position.y=spider.targetY;
+            spider.state="hunting";
+            spider.timer=0;
+            dangerEl.textContent="거미가 빠르게 추격 중!";
+          }
+        }
+
+        else if(spider.state==="hunting"){
+          const toFly=fly.position.clone().sub(spider.mesh.position);
+          const distance=toFly.length();
+          if(distance>0.001){
+            const direction=toFly.normalize();
+            const speed=spider.huntSpeed+Math.min(survival*0.018,1.0);
+            spider.mesh.position.addScaledVector(direction,speed*dt);
+
+            spider.mesh.position.x=THREE.MathUtils.clamp(
+              spider.mesh.position.x,-5.9,5.9
+            );
+            spider.mesh.position.y=THREE.MathUtils.clamp(
+              spider.mesh.position.y,0.65,4.7
+            );
+            spider.mesh.position.z=THREE.MathUtils.clamp(
+              spider.mesh.position.z,-4.0,4.0
+            );
+            spider.mesh.lookAt(fly.position);
+          }
+
+          spider.mesh.position.y+=
+            Math.sin(performance.now()*0.021+spider.phase)*0.006;
+          animateSpiderLegs(spider,3.8);
+
+          if(spider.timer>=spider.huntDuration){
+            spider.state="ascending";
+            spider.timer=0;
+            dangerEl.style.display="none";
+          }
+        }
+
+        else if(spider.state==="ascending"){
+          spider.mesh.position.y+=3.9*dt;
+          spider.mesh.position.x=THREE.MathUtils.lerp(
+            spider.mesh.position.x,spider.anchor.x,0.055
+          );
+          spider.mesh.position.z=THREE.MathUtils.lerp(
+            spider.mesh.position.z,spider.anchor.z,0.055
+          );
+          animateSpiderLegs(spider,1.2);
+
+          if(spider.mesh.position.y>=6.08){
+            spider.mesh.position.y=6.08;
+            spider.state="waiting";
+            spider.timer=0;
+            spider.huntDuration=2.0+Math.random()*0.8;
+            spider.huntSpeed=4.2+Math.random()*0.9;
+
+            spidersInCurrentAttack=Math.max(
+              0,
+              spidersInCurrentAttack-1
+            );
+
+            // 두 마리가 모두 위로 돌아간 뒤에만 파리채 차례 시작
+            if(spidersInCurrentAttack===0){
+              finishAttack("spider");
+            }
+          }
+        }
+
+        updateSpiderWeb(spider);
+
+        if(
+          spider.state!=="waiting" &&
+          fly.position.distanceTo(spider.mesh.position)<0.68
+        ){
+          gameOver("거미에게 잡혔습니다.");
+        }
+      }
+    }    // ---------- 팔 + 파리채 ----------
+    function cylinderBetween(a,b,r,mat) {
+      const mid=a.clone().add(b).multiplyScalar(0.5);
+      const len=a.distanceTo(b);
+      const mesh=new THREE.Mesh(new THREE.CylinderGeometry(r,r,len,16),mat);
+      mesh.position.copy(mid);
+      mesh.quaternion.setFromUnitVectors(
+        new THREE.Vector3(0,1,0),
+        b.clone().sub(a).normalize()
+      );
+      mesh.castShadow=true;
+      return mesh;
+    }
+
+    const armRoot=new THREE.Group();
+    armRoot.position.set(5.1,0,2.8);
+    scene.add(armRoot);
+
+    const skinMat=new THREE.MeshStandardMaterial({color:0xd69a74,roughness:0.72});
+    const sleeveMat=new THREE.MeshStandardMaterial({color:0x325d98,roughness:0.75});
+
+    const shoulder=new THREE.Vector3(3.5,5.25,2.45);
+    const elbow=new THREE.Vector3(1.65,4.45,1.25);
+    const wrist=new THREE.Vector3(0,3.72,0);
+    armRoot.add(cylinderBetween(shoulder,elbow,0.34,sleeveMat));
+    armRoot.add(cylinderBetween(elbow,wrist,0.27,skinMat));
+
+    const hand=new THREE.Mesh(new THREE.SphereGeometry(0.34,18,18),skinMat);
+    hand.scale.set(1.05,0.8,0.85);
+    hand.position.copy(wrist);
+    hand.castShadow=true;
+    armRoot.add(hand);
+
+    const swatterPivot=new THREE.Group();
+    swatterPivot.position.copy(wrist);
+    armRoot.add(swatterPivot);
+
+    // 검은 손잡이
+    const handle=new THREE.Mesh(
+      new THREE.CylinderGeometry(0.075,0.095,2.72,14),
+      new THREE.MeshStandardMaterial({color:0x1d2328,roughness:0.58})
+    );
+    handle.position.y=-1.36;
+    handle.castShadow=true;
+    swatterPivot.add(handle);
+
+    // 주황색 전기 파리채 헤드
+    const pad=new THREE.Group();
+    pad.position.y=-2.82;
+    swatterPivot.add(pad);
+
+    const orangeMat=new THREE.MeshStandardMaterial({
+      color:0xff6a00,emissive:0x4d1200,emissiveIntensity:0.45,roughness:0.42
+    });
+    const wireMat=new THREE.MeshBasicMaterial({color:0xffb36b});
+
+    const outerRing=new THREE.Mesh(
+      new THREE.TorusGeometry(0.66,0.075,14,52),
+      orangeMat
+    );
+    outerRing.rotation.x=Math.PI/2;
+    outerRing.scale.x=1.28;
+    outerRing.castShadow=true;
+    pad.add(outerRing);
+
+    const innerRing=new THREE.Mesh(
+      new THREE.TorusGeometry(0.53,0.025,10,48),
+      wireMat
+    );
+    innerRing.rotation.x=Math.PI/2;
+    innerRing.scale.x=1.28;
+    pad.add(innerRing);
+
+    // 전기망
+    for(let i=-4;i<=4;i++){
+      const x=i*0.14;
+      const half=0.50*Math.sqrt(Math.max(0,1-(x/0.64)*(x/0.64)));
+      const bar=new THREE.Mesh(
+        new THREE.BoxGeometry(0.018,0.025,Math.max(0.08,half*2)),
+        wireMat
+      );
+      bar.position.x=x*1.18;
+      pad.add(bar);
+    }
+    for(let i=-3;i<=3;i++){
+      const z=i*0.14;
+      const half=0.69*Math.sqrt(Math.max(0,1-(z/0.50)*(z/0.50)));
+      const bar=new THREE.Mesh(
+        new THREE.BoxGeometry(Math.max(0.08,half*2),0.025,0.018),
+        wireMat
+      );
+      bar.position.z=z;
+      pad.add(bar);
+    }
+
+    // 번개 문양
+    const boltPoints=[
+      new THREE.Vector3(-0.15,0.04,-0.40),
+      new THREE.Vector3(0.06,0.04,-0.12),
+      new THREE.Vector3(-0.03,0.04,-0.12),
+      new THREE.Vector3(0.18,0.04,0.15),
+      new THREE.Vector3(0.05,0.04,0.15),
+      new THREE.Vector3(0.18,0.04,0.42)
+    ];
+    const bolt=new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(boltPoints),
+      new THREE.LineBasicMaterial({color:0xffffff})
+    );
+    pad.add(bolt);
+
+    // 경고 표시
+    const markerMat=new THREE.MeshBasicMaterial({
+      color:0x00bfff,transparent:true,opacity:0.82,
+      side:THREE.DoubleSide,depthWrite:false
+    });
+    const marker=new THREE.Mesh(new THREE.RingGeometry(0.98,1.38,48),markerMat);
+    marker.rotation.x=-Math.PI/2;
+    marker.position.y=0.035;
+    marker.visible=false;
+    scene.add(marker);
+
+    const pathColumn=new THREE.Mesh(
+      new THREE.CylinderGeometry(1.28,1.28,4.8,32,1,true),
+      new THREE.MeshBasicMaterial({
+        color:0x00bfff,transparent:true,opacity:0.10,
+        side:THREE.DoubleSide,depthWrite:false
+      })
+    );
+    pathColumn.position.y=2.4;
+    pathColumn.visible=false;
+    scene.add(pathColumn);
+
+    const strikeTarget=new THREE.Vector3();
+    const parkedTarget=new THREE.Vector3(5.1,0,2.8);
+    let swatterState="waiting";
+    let stateTime=0;
+    let hitChecked=false;
+
+    // 공격 순서 제어: 거미 → 전기 파리채 → 거미 → 전기 파리채
+    let nextAttackType="spider";
+    let activeAttack=null;
+    let attackCooldown=1.35;
+    let spidersInCurrentAttack=0;
+
+    function easeOutCubic(t){return 1-Math.pow(1-t,3);}
+    function easeInCubic(t){return t*t*t;}
+
+    function finishAttack(type){
+      if(activeAttack!==type)return;
+      activeAttack=null;
+      attackCooldown=1.25+Math.random()*0.65;
+      dangerEl.style.display="none";
+    }
+
+    function updateAttackDirector(dt){
+      if(activeAttack!==null)return;
+      attackCooldown-=dt;
+      if(attackCooldown>0)return;
+
+      if(nextAttackType==="spider"){
+        if(startSpiderAttack()){
+          activeAttack="spider";
+          nextAttackType="swatter";
+        }else{
+          attackCooldown=0.25;
+        }
+      }else{
+        activeAttack="swatter";
+        nextAttackType="spider";
+        beginWarning();
+      }
+    }
+
+    // 공격 후 바닥에 남는 전기장
+    const electricFields=[];
+
+    function refreshElectricArc(line){
+      const startAngle=Math.random()*Math.PI*2;
+      const endAngle=startAngle+(0.8+Math.random()*1.9)*(Math.random()<0.5?-1:1);
+      const points=[];
+      const count=7;
+      for(let i=0;i<count;i++){
+        const t=i/(count-1);
+        const angle=THREE.MathUtils.lerp(startAngle,endAngle,t);
+        const radius=THREE.MathUtils.lerp(1.13,0.20,t)+
+          (Math.random()-0.5)*0.16;
+        points.push(new THREE.Vector3(
+          Math.cos(angle)*radius,
+          0.055+Math.random()*0.035,
+          Math.sin(angle)*radius
+        ));
+      }
+      line.geometry.dispose();
+      line.geometry=new THREE.BufferGeometry().setFromPoints(points);
+    }
+
+    function createElectricField(position){
+      const group=new THREE.Group();
+      group.position.set(position.x,0.045,position.z);
+      scene.add(group);
+
+      const disk=new THREE.Mesh(
+        new THREE.CircleGeometry(1.28,48),
+        new THREE.MeshBasicMaterial({
+          color:0x006eff,transparent:true,opacity:0.18,
+          side:THREE.DoubleSide,depthWrite:false,
+          blending:THREE.AdditiveBlending
+        })
+      );
+      disk.rotation.x=-Math.PI/2;
+      group.add(disk);
+
+      const ring=new THREE.Mesh(
+        new THREE.TorusGeometry(1.16,0.065,10,48),
+        new THREE.MeshBasicMaterial({
+          color:0x49d7ff,transparent:true,opacity:0.92,
+          blending:THREE.AdditiveBlending
+        })
+      );
+      ring.rotation.x=Math.PI/2;
+      group.add(ring);
+
+      const lines=[];
+      for(let i=0;i<7;i++){
+        const line=new THREE.Line(
+          new THREE.BufferGeometry(),
+          new THREE.LineBasicMaterial({
+            color:i%2===0?0xffffff:0x48cfff,
+            transparent:true,opacity:0.9,
+            blending:THREE.AdditiveBlending
+          })
+        );
+        refreshElectricArc(line);
+        group.add(line);
+        lines.push(line);
+      }
+
+      const light=new THREE.PointLight(0x2cbcff,2.2,4.5);
+      light.position.y=0.38;
+      group.add(light);
+
+      const field={
+        group,disk,ring,lines,light,
+        life:3.2,maxLife:3.2,arcTimer:0,
+        stunnedFly:false,phase:Math.random()*Math.PI*2
+      };
+      electricFields.push(field);
+      return field;
+    }
+
+    function updateElectricFields(dt){
+      for(let i=electricFields.length-1;i>=0;i--){
+        const field=electricFields[i];
+        field.life-=dt;
+        field.arcTimer-=dt;
+
+        const pulse=1+Math.sin(performance.now()*0.018+field.phase)*0.08;
+        field.group.scale.setScalar(pulse);
+        field.ring.material.opacity=0.62+Math.sin(performance.now()*0.025)*0.28;
+        field.disk.material.opacity=0.10+Math.sin(performance.now()*0.021+1)*0.07;
+        field.light.intensity=1.6+Math.random()*1.4;
+
+        if(field.arcTimer<=0){
+          field.arcTimer=0.065;
+          for(const line of field.lines)refreshElectricArc(line);
+        }
+
+        const horizontal=Math.hypot(
+          fly.position.x-field.group.position.x,
+          fly.position.z-field.group.position.z
+        );
+        if(
+          !field.stunnedFly &&
+          horizontal<1.32 &&
+          fly.position.y<1.65
+        ){
+          field.stunnedFly=true;
+          applyStun(1.45,"남아 있던 전기에 닿았습니다!");
+        }
+
+        const fade=Math.max(0,field.life/field.maxLife);
+        if(field.life<0.75){
+          field.group.traverse(obj=>{
+            if(obj.material && "opacity" in obj.material){
+              obj.material.opacity=Math.min(obj.material.opacity,fade);
+            }
+          });
+        }
+
+        if(field.life<=0){
+          scene.remove(field.group);
+          field.group.traverse(obj=>{
+            if(obj.geometry)obj.geometry.dispose();
+            if(obj.material)obj.material.dispose();
+          });
+          electricFields.splice(i,1);
+        }
+      }
+    }
+
+    function beginWarning(){
+      swatterState="warning";
+      stateTime=0;
+      hitChecked=false;
+      const predict=velocity.clone().multiplyScalar(0.34);
+      strikeTarget.set(
+        THREE.MathUtils.clamp(fly.position.x+predict.x,-5.4,5.4),
+        0,
+        THREE.MathUtils.clamp(fly.position.z+predict.z,-3.65,3.65)
+      );
+      marker.position.set(strikeTarget.x,0.035,strikeTarget.z);
+      pathColumn.position.set(strikeTarget.x,2.4,strikeTarget.z);
+      marker.visible=true;
+      pathColumn.visible=true;
+      dangerEl.textContent="전기 파리채 경고!";
+      dangerEl.style.background="rgba(0,105,205,.90)";
+      dangerEl.style.display="block";
+    }
+
+    function updateSwatter(dt){
+      stateTime+=dt;
+
+      if(swatterState==="waiting"){
+        swatterPivot.rotation.x=THREE.MathUtils.lerp(
+          swatterPivot.rotation.x,-1.05,0.08
+        );
+        armRoot.position.lerp(parkedTarget,0.025);
+        return;
+      }
+
+      if(swatterState==="warning"){
+        armRoot.position.x=THREE.MathUtils.lerp(
+          armRoot.position.x,strikeTarget.x,0.09
+        );
+        armRoot.position.z=THREE.MathUtils.lerp(
+          armRoot.position.z,strikeTarget.z,0.09
+        );
+        swatterPivot.rotation.x=THREE.MathUtils.lerp(
+          swatterPivot.rotation.x,-1.05,0.14
+        );
+
+        const pulse=1+Math.sin(performance.now()*0.018)*0.11;
+        marker.scale.setScalar(pulse);
+        marker.material.opacity=0.58+Math.sin(performance.now()*0.02)*0.22;
+
+        const remain=Math.max(0,1.55-stateTime);
+        dangerEl.textContent=`전기 파리채 경고 ${remain.toFixed(1)}초`;
+        if(stateTime>=1.55){
+          swatterState="strike";
+          stateTime=0;
+        }
+        return;
+      }
+
+      if(swatterState==="strike"){
+        const t=Math.min(stateTime/0.30,1);
+        swatterPivot.rotation.x=THREE.MathUtils.lerp(
+          -1.05,0,easeInCubic(t)
+        );
+        marker.material.opacity=0.95;
+
+        if(t>0.78 && !hitChecked){
+          hitChecked=true;
+          const newField=createElectricField(strikeTarget);
+
+          const horizontal=Math.hypot(
+            fly.position.x-strikeTarget.x,
+            fly.position.z-strikeTarget.z
+          );
+          if(horizontal<1.38 && fly.position.y<1.95){
+            newField.stunnedFly=true;
+            gameOver("전기 파리채에 직접 맞았습니다.");
+          }
+          camera.position.y+=0.25;
+        }
+
+        if(t>=1){
+          swatterState="impact";
+          stateTime=0;
+        }
+        return;
+      }
+
+      if(swatterState==="impact"){
+        swatterPivot.rotation.x=0;
+        if(stateTime>=0.18){
+          swatterState="recover";
+          stateTime=0;
+          marker.visible=false;
+          pathColumn.visible=false;
+          dangerEl.style.display="none";
+        }
+        return;
+      }
+
+      if(swatterState==="recover"){
+        const t=Math.min(stateTime/0.62,1);
+        swatterPivot.rotation.x=THREE.MathUtils.lerp(
+          0,-1.05,easeOutCubic(t)
+        );
+        if(t>=1){
+          swatterState="waiting";
+          stateTime=0;
+          finishAttack("swatter");
+        }
+      }
+    }    // ---------- 게임 상태 ----------
+    const keys={};
+    addEventListener("keydown",e=>keys[e.code]=true);
+    addEventListener("keyup",e=>keys[e.code]=false);
+
+    let score=0;
+    let survival=0;
+    let dead=false;
+    const velocity=new THREE.Vector3();
+    let trailTimer=0;
+    let eatParticleTimer=0;
+    let stunTimer=0;
+
+    const scoreEl=document.querySelector("#score");
+    const timeEl=document.querySelector("#time");
+    const eatingEl=document.querySelector("#eating");
+    const dangerEl=document.querySelector("#danger");
+    const stunEl=document.querySelector("#stun");
+    const panel=document.querySelector("#panel");
+    const result=document.querySelector("#result");
+    document.querySelector("#restart").onclick=()=>location.reload();
+
+    function applyStun(duration=1.4,message="감전되었습니다!"){
+      stunTimer=Math.max(stunTimer,duration);
+      velocity.set(0,0,0);
+      score=Math.max(0,score-8);
+      stunEl.textContent=`${message} ${stunTimer.toFixed(1)}초 기절`;
+      stunEl.style.display="block";
+    }
+
+    function gameOver(reason="거미에게 잡혔습니다."){
+      if(dead)return;
+      dead=true;
+      result.textContent=`${reason} 최종 점수 ${Math.floor(score)}점 · ${survival.toFixed(1)}초 생존`;
+      panel.style.display="block";
+      dangerEl.style.display="none";
+      stunEl.style.display="none";
+    }
+
+    function clampFly(){
+      fly.position.x=THREE.MathUtils.clamp(fly.position.x,-6.35,6.35);
+      fly.position.y=THREE.MathUtils.clamp(fly.position.y,0.48,5.35);
+      fly.position.z=THREE.MathUtils.clamp(fly.position.z,-4.25,4.25);
+    }
+
+    function updateFood(dt){
+      let eatingNow=null;
+      for(const food of foods){
+        if(food.health<=0){
+          food.respawn-=dt;
+          if(food.respawn<=0){
+            food.health=food.maxHealth;
+            food.edible.visible=true;
+            food.edible.scale.setScalar(1);
+          }
+          continue;
+        }
+
+        const horizontal=Math.hypot(
+          fly.position.x-food.center.x,
+          fly.position.z-food.center.z
+        );
+        const onTop=horizontal<food.radius && fly.position.y>0.42 && fly.position.y<1.65;
+
+        if(onTop){
+          eatingNow=food;
+          food.health=Math.max(0,food.health-42*dt);
+          score+=13*dt;
+
+          const ratio=food.health/food.maxHealth;
+          food.edible.scale.set(0.55+ratio*0.45,0.30+ratio*0.70,0.55+ratio*0.45);
+
+          eatParticleTimer+=dt;
+          if(eatParticleTimer>0.055){
+            eatParticleTimer=0;
+            const color=food.name==="김치찌개"?0xff653b:food.name==="햄"?0xff9a9f:0xffefb0;
+            spawnCrumb(fly.position.clone().add(new THREE.Vector3(0,-0.15,0)),color);
+          }
+
+          if(food.health<=0){
+            score+=food.points;
+            food.edible.visible=false;
+            food.respawn=5;
+          }
+        }
+      }
+
+      if(eatingNow){
+        const percent=Math.ceil(eatingNow.health/eatingNow.maxHealth*100);
+        eatingEl.textContent=`${eatingNow.name} 먹는 중 · 남은 양 ${percent}%`;
+      }else{
+        eatingEl.textContent="";
+        eatParticleTimer=0;
+      }
+    }
+
+    const clock=new THREE.Clock();
+    function animate(){
+      requestAnimationFrame(animate);
+      const dt=Math.min(clock.getDelta(),0.033);
+
+      if(!dead){
+        survival+=dt;
+        score+=dt*2;
+
+        const input=new THREE.Vector3();
+        if(keys["KeyW"])input.z-=1;
+        if(keys["KeyS"])input.z+=1;
+        if(keys["KeyA"])input.x-=1;
+        if(keys["KeyD"])input.x+=1;
+        if(keys["Space"])input.y+=1;
+        if(keys["ShiftLeft"]||keys["ShiftRight"])input.y-=1;
+
+        const stunned=stunTimer>0;
+        if(stunned){
+          stunTimer=Math.max(0,stunTimer-dt);
+          velocity.multiplyScalar(Math.exp(-13*dt));
+          stunEl.textContent=`감전! ${stunTimer.toFixed(1)}초 기절`;
+          stunEl.style.display="block";
+          body.material.emissive.setHex(0x006dff);
+          body.material.emissiveIntensity=2.0;
+          fly.rotation.y+=dt*8.5;
+          fly.position.y+=Math.sin(performance.now()*0.045)*0.004;
+          if(stunTimer<=0){
+            stunEl.style.display="none";
+            body.material.emissive.setHex(0x000000);
+            body.material.emissiveIntensity=1;
+          }
+        }else{
+          stunEl.style.display="none";
+          body.material.emissive.setHex(0x000000);
+          body.material.emissiveIntensity=1;
+        }
+
+        const accelerating=!stunned && input.lengthSq()>0;
+        if(accelerating){
+          input.normalize();
+          velocity.addScaledVector(input,20*dt);
+        }
+
+        const damping=stunned?13:(accelerating?1.9:6.5);
+        velocity.multiplyScalar(Math.exp(-damping*dt));
+
+        const maxSpeed=7.2;
+        if(velocity.length()>maxSpeed)velocity.setLength(maxSpeed);
+        fly.position.addScaledVector(velocity,dt);
+        clampFly();
+
+        const horizontalSpeed=Math.hypot(velocity.x,velocity.z);
+        if(horizontalSpeed>0.18){
+          fly.rotation.y=Math.atan2(velocity.x,velocity.z);
+        }
+        fly.rotation.z=THREE.MathUtils.lerp(fly.rotation.z,-velocity.x*0.075,0.12);
+        fly.rotation.x=THREE.MathUtils.lerp(fly.rotation.x,velocity.z*0.045,0.12);
+
+        // 빠른 날갯짓
+        const flap=Math.sin(performance.now()*0.09)*1.06;
+        leftWing.rotation.y=flap;
+        rightWing.rotation.y=-flap;
+
+        trailTimer+=dt;
+        if(velocity.length()>3.5 && trailTimer>0.035){
+          trailTimer=0;
+          spawnTrail();
+        }
+
+        updateFood(dt);
+
+        updateAttackDirector(dt);
+        updateHangingSpiders(dt);
+        updateSwatter(dt);
+        updateElectricFields(dt);
+
+        scoreEl.textContent=Math.floor(score);
+        timeEl.textContent=survival.toFixed(1);
+      }
+
+      for(let i=trails.length-1;i>=0;i--){
+        const t=trails[i];
+        t.life-=dt;
+        t.mesh.material.opacity=Math.max(0,t.life/0.34*0.55);
+        t.mesh.scale.multiplyScalar(0.97);
+        if(t.life<=0){
+          scene.remove(t.mesh);
+          trails.splice(i,1);
+        }
+      }
+
+      for(let i=crumbParticles.length-1;i>=0;i--){
+        const p=crumbParticles[i];
+        p.life-=dt;
+        p.mesh.position.addScaledVector(p.velocity,dt);
+        p.velocity.y-=1.3*dt;
+        p.mesh.material.opacity=Math.max(0,p.life/0.55);
+        if(p.life<=0){
+          scene.remove(p.mesh);
+          crumbParticles.splice(i,1);
+        }
+      }
+
+      const speedRatio=Math.min(velocity.length()/7.2,1);
+      camera.fov=THREE.MathUtils.lerp(camera.fov,60+speedRatio*8,0.08);
+      camera.updateProjectionMatrix();
+
+      controls.target.lerp(fly.position,0.10);
+      controls.update();
+
+      const w=innerWidth,h=innerHeight;
+      if(canvas.width!==w||canvas.height!==h){
+        renderer.setSize(w,h,false);
+        camera.aspect=w/h;
+        camera.updateProjectionMatrix();
+      }
+      renderer.render(scene,camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>
